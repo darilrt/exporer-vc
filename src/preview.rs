@@ -192,7 +192,7 @@ fn system_fonts() -> Arc<usvg::fontdb::Database> {
 
 /// `tiny-skia` gives premultiplied alpha; gpui takes straight alpha.
 fn unpremultiply(rgba: &mut [u8]) {
-    for pixel in rgba.chunks_exact_mut(4) {
+    for pixel in rgba.as_chunks_mut::<4>().0 {
         let alpha = u16::from(pixel[3]);
         if alpha == 0 || alpha == 255 {
             continue;
@@ -205,7 +205,7 @@ fn unpremultiply(rgba: &mut [u8]) {
 
 /// gpui takes images in BGRA order.
 fn render_image(mut pixels: RgbaImage) -> RenderImage {
-    for pixel in pixels.chunks_exact_mut(4) {
+    for pixel in pixels.as_chunks_mut::<4>().0 {
         pixel.swap(0, 2);
     }
     RenderImage::new(vec![Frame::new(pixels)])

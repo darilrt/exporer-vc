@@ -13,13 +13,14 @@ futures = "0.3.31"
 # Already in Cargo.lock through gpui, with the same features: decoding images and SVGs for the
 # preview panel.
 image = "0.25.8"
-resvg = { version = "0.45.1", default-features = false, features = ["text", "system-fonts", "memmap-fonts"] }
-# Pinned: the GPUI API is 0.x and changes between releases.
-# Cargo.lock starts from the lockfile published with gpui 0.2.2: with libc >= 0.2.191,
-# xattr 0.2.3 (pulled in by gpui through gpui_http_client) does not compile.
-gpui = "=0.2.2"
-# Already in Cargo.lock through gpui, with the version constraint explained above: a new session
-# for programs launched with `&` and signals to a command's process group.
+resvg = { version = "0.49", default-features = false, features = ["text", "system-fonts", "memmap-fonts"] }
+# gpui from Zed's repository, pinned to a commit: crates.io stops at 0.2.2, which cannot drag files
+# out of the window. Its API changes between commits; update the two together and on purpose.
+# Building it needs the Rust version in rust-toolchain.toml.
+gpui = { git = "https://github.com/zed-industries/zed", rev = "fb4fcc2084f0fe9015d68f2abac6b162c85bfd93" }
+gpui_platform = { git = "https://github.com/zed-industries/zed", rev = "fb4fcc2084f0fe9015d68f2abac6b162c85bfd93", default-features = false, features = ["wayland", "x11"] }
+# Already in Cargo.lock through gpui: a new session for programs launched with `&` and signals to
+# a command's process group.
 libc = "0.2.177"
 jiff = { version = "0.2.45", default-features = false, features = ["std", "tz-system", "tzdb-zoneinfo"] }
 # Already in Cargo.lock through gpui; the text field uses it to move by grapheme.

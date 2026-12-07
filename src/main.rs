@@ -14,7 +14,7 @@ use std::ffi::OsString;
 use std::path::PathBuf;
 
 use gpui::{
-    App, AppContext, Application, Bounds, TitlebarOptions, WindowBounds, WindowOptions, px, size,
+    App, AppContext, Bounds, TitlebarOptions, WindowBounds, WindowOptions, px, size,
 };
 
 use crate::explorer::{Explorer, Quit};
@@ -44,7 +44,7 @@ fn start_location() -> (PathBuf, Option<OsString>) {
 fn main() {
     let (start, select) = start_location();
 
-    Application::new()
+    gpui_platform::application()
         .with_assets(assets::Assets)
         .run(move |cx: &mut App| {
             if let Err(error) = assets::load_fonts(cx) {
@@ -54,7 +54,7 @@ fn main() {
             explorer::bind_keys(cx);
             text_input::bind_keys(cx);
             cx.on_action(|_: &Quit, cx| cx.quit());
-            cx.on_window_closed(|cx| {
+            cx.on_window_closed(|cx, _| {
                 if cx.windows().is_empty() {
                     cx.quit();
                 }
@@ -75,11 +75,14 @@ fn main() {
             let opened = cx.open_window(options, |window, cx| {
                 cx.new(|cx| Explorer::new(start, select, window, cx))
             });
-            if let Err(error) = opened {
-                eprintln!("exporer: could not open the window: {error:#}");
-                cx.quit();
-                return;
-            }
-            cx.activate(true);
+            cx.spawn(async move |cx| {
+                if let Err(error) = opened.await {
+                    eprintln!("exporer: could not open the window: {error:#}");
+                    cx.update(|cx| cx.quit());
+                    return;
+                }
+                cx.update(|cx| cx.activate(true));
+            })
+            .detach();
         });
 }

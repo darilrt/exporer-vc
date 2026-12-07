@@ -47,6 +47,12 @@ Zed editor.
 - **Delete** with `dd`, which asks for confirmation and moves entries to the trash (the freedesktop.org trash that Dolphin and
   Nautilus use, so they can be restored from there), or `D`, which deletes them for good after
   asking in a confirmation dialog.
+- **Drag and drop** with other applications. Files dropped on a folder row go into that folder;
+  dropped anywhere else in the list, into the current folder. They are copied, or moved with
+  `Shift` held (on Wayland the source application may keep the keyboard while dragging, and then
+  they are copied). Drag a row out of the window to drop it into a browser, a file manager or any
+  other application; dragging a marked row takes every mark. Dragging out works on Wayland, not
+  yet on X11.
 - **Quick look** with `Space`: a large preview of the entry under the cursor floats over the list,
   whatever the window size, and follows the cursor as you move.
 
@@ -157,7 +163,8 @@ clipboard, `Backspace`, `Delete` and `Ctrl+Backspace` / `Ctrl+W` to delete a wor
 ### Mouse
 
 Click selects a row, double-click opens a folder, the wheel scrolls, `Ctrl`+click and
-`Shift`+click mark rows.
+`Shift`+click mark rows. Dragging a row out of the window drops it into another application;
+files dropped on the list are copied into the current folder, or into the folder row under them.
 
 ### Escape
 
@@ -168,7 +175,9 @@ panel, the search highlight and the marks.
 
 You need:
 
-- A Rust toolchain with edition 2024 support (tested with Rust 1.97).
+- Rust 1.100, the version Zed pins: `rust-toolchain.toml` makes rustup install it. exporer uses
+  GPUI from Zed's repository, pinned to a commit, because the release on crates.io (0.2.2) cannot
+  drag files out of the window.
 - Linux with Wayland or X11 and a Vulkan-capable graphics driver.
 - The development files for xcb and xkbcommon (on Debian or Ubuntu: `libxcb1-dev`,
   `libxkbcommon-dev` and `libxkbcommon-x11-dev`).

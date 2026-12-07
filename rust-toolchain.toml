@@ -1,0 +1,4 @@
+[toolchain]
+# The version Zed pins: its gpui does not build with older ones.
+channel = "1.100.0"
+components = ["clippy", "rustfmt"]

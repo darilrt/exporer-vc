@@ -25,11 +25,11 @@ use futures::channel::mpsc;
 use futures::future::{self, Either};
 
 use gpui::{
-    AnyElement, App, ClickEvent, Context, Div, ElementId, Entity, FocusHandle, Focusable,
-    FontWeight, HighlightStyle, Hsla, ImageSource, KeyBinding, ListHorizontalSizingBehavior,
-    ObjectFit, ScrollStrategy, SharedString, Stateful, StyledImage, StyledText, Subscription, Svg,
-    Task, Transformation, UniformListScrollHandle, Window, actions, div, img, prelude::*, px,
-    radians, relative, svg, transparent_black, uniform_list,
+    AnyElement, App, ClickEvent, Context, Div, ElementId, Entity, ExternalPaths, FocusHandle,
+    Focusable, FontWeight, HighlightStyle, Hsla, ImageSource, KeyBinding,
+    ListHorizontalSizingBehavior, ObjectFit, ScrollStrategy, SharedString, Stateful, StyledImage,
+    StyledText, Subscription, Svg, Task, Transformation, UniformListScrollHandle, Window, actions,
+    div, img, prelude::*, px, radians, relative, svg, transparent_black, uniform_list,
 };
 
 use crate::assets::{MONO_FONT, UI_FONT, icon};
@@ -342,7 +342,7 @@ impl Job {
         }
         let offset = state.base_handle.offset();
         let max = state.base_handle.max_offset();
-        -offset.y >= max.height - px(OUTPUT_ROW_HEIGHT / 2.)
+        -offset.y >= max.y - px(OUTPUT_ROW_HEIGHT / 2.)
     }
 
     fn scroll_to_end(&self) {
@@ -483,7 +483,7 @@ impl Explorer {
         cx: &mut Context<Self>,
     ) -> Self {
         let focus = cx.focus_handle();
-        window.focus(&focus);
+        window.focus(&focus, cx);
         let path_input = cx.new(TextInput::new);
         let command_input = cx.new(TextInput::new);
         let path_focus = path_input.focus_handle(cx);
@@ -773,7 +773,7 @@ impl Explorer {
         self.mode = Mode::Insert;
         self.visual = None;
         self.path_error = None;
-        window.focus(&self.path_input.focus_handle(cx));
+        window.focus(&self.path_input.focus_handle(cx), cx);
         cx.notify();
     }
 
@@ -892,7 +892,7 @@ impl Explorer {
         self.path_error = None;
         self.command_error = None;
         self._locate = None;
-        window.focus(&self.focus);
+        window.focus(&self.focus, cx);
         cx.notify();
     }
 
@@ -917,7 +917,7 @@ impl Explorer {
         self.command_error = None;
         self.mode = Mode::Command(kind);
         self.visual = None;
-        window.focus(&self.command_input.focus_handle(cx));
+        window.focus(&self.command_input.focus_handle(cx), cx);
         cx.notify();
     }
 
@@ -1471,6 +1471,11 @@ impl Explorer {
             return;
         };
         let dir = self.cwd.clone();
+        self.paste_into(register, dir, cx);
+    }
+
+    /// Copies or moves `register`'s entries into `dir`, in the background.
+    fn paste_into(&mut self, register: Register, dir: PathBuf, cx: &mut Context<Self>) {
         let verb = match register.op {
             fileops::Op::Copy => "Copying",
             fileops::Op::Move => "Moving",
@@ -1491,6 +1496,28 @@ impl Explorer {
                 this.paste_finished(register, dir, report, cx);
             },
         );
+    }
+
+    /// Files dropped from another application: copied into `dir`, or moved with `Shift` held.
+    /// On Wayland the keyboard stays with the source application while dragging, so `Shift` may
+    /// not arrive; copying is then the safe choice.
+    fn drop_external(
+        &mut self,
+        paths: &ExternalPaths,
+        dir: PathBuf,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        let paths = paths.paths().to_vec();
+        if paths.is_empty() {
+            return;
+        }
+        let op = if window.modifiers().shift {
+            fileops::Op::Move
+        } else {
+            fileops::Op::Copy
+        };
+        self.paste_into(Register { op, paths }, dir, cx);
     }
 
     /// Runs `work` on a thread of its own with a row that shows its progress, then `done` with
@@ -1619,7 +1646,7 @@ impl Explorer {
         self.confirm_targets = Some(paths);
         self.confirm_permanent = permanent;
         self.mode = Mode::Confirm;
-        window.focus(&self.confirm_focus);
+        window.focus(&self.confirm_focus, cx);
         cx.notify();
     }
 
@@ -1739,7 +1766,7 @@ impl Explorer {
         self.search_history.reset();
         self.search_origin = self.cursor;
         self.mode = Mode::Search;
-        window.focus(&self.search_input.focus_handle(cx));
+        window.focus(&self.search_input.focus_handle(cx), cx);
         cx.notify();
     }
 
@@ -1774,7 +1801,7 @@ impl Explorer {
         self.search_highlight = true;
         // Normal mode first, so losing the field's focus does not cancel the search.
         self.mode = Mode::Normal;
-        window.focus(&self.focus);
+        window.focus(&self.focus, cx);
         cx.notify();
     }
 
@@ -2092,20 +2119,45 @@ impl Explorer {
                                 .collect::<Vec<_>>()
                         }),
                     )
-                    .track_scroll(self.scroll.clone())
+                    .track_scroll(&self.scroll)
                     .size_full(),
                 )
                 .into_any_element()
         };
 
+        let drop_bg = t.mark_bg;
         div()
             .flex_1()
             .min_w_0()
             .flex()
             .flex_col()
             .overflow_hidden()
+            // Files dropped outside a folder row go to the shown folder.
+            .drag_over::<ExternalPaths>(move |style, _, _, _| style.bg(drop_bg))
+            .on_drop(cx.listener(|this, paths: &ExternalPaths, window, cx| {
+                let dir = this.cwd.clone();
+                this.drop_external(paths, dir, window, cx);
+            }))
             .child(header)
             .child(body)
+    }
+
+    /// What dragging a row takes: every mark if the row is marked, otherwise the row alone.
+    fn drag_paths(&self, row: usize) -> Option<Vec<PathBuf>> {
+        let path = self.row_path(row)?;
+        if self.marks.contains(&path) {
+            Some(selection::targets(&self.marks, None))
+        } else {
+            Some(vec![path])
+        }
+    }
+
+    /// The folder a row receives dropped files into: folders only, never `..`.
+    fn drop_folder(&self, row: usize) -> Option<PathBuf> {
+        match self.row(row)? {
+            Row::Entry(entry) if entry.is_dir() => Some(self.cwd.join(&entry.file_name)),
+            _ => None,
+        }
     }
 
     fn render_row(
@@ -2146,6 +2198,27 @@ impl Explorer {
             .on_click(cx.listener(move |this, event: &ClickEvent, _, cx| {
                 this.click_row(index, event, cx);
             }))
+            .when_some(self.drop_folder(index), |row, dir| {
+                let (bg, border) = (t.mark_bg, t.accent);
+                row.drag_over::<ExternalPaths>(move |style, _, _, _| {
+                    style.bg(bg).border_color(border)
+                })
+                .on_drop(cx.listener(
+                    move |this, paths: &ExternalPaths, window, cx| {
+                        this.drop_external(paths, dir.clone(), window, cx);
+                    },
+                ))
+            })
+            .when_some(self.drag_paths(index), |row, paths| {
+                row.on_drag(DraggedFiles(paths), |files, _, _, cx| {
+                    cx.new(|_| files.clone())
+                })
+                .external_drag_payload(|files: &DraggedFiles, _, _| {
+                    Some(gpui::ExternalDragPayload::Files(gpui::FileDragPaths::new(
+                        files.0.iter().map(|path| (path.clone(), path.is_dir())),
+                    )))
+                })
+            })
             .when(cut, |row| row.opacity(0.45))
             .child(
                 div()
@@ -2651,7 +2724,7 @@ impl Explorer {
         // Long lines are not wrapped: the panel scrolls horizontally.
         .with_horizontal_sizing_behavior(ListHorizontalSizingBehavior::Unconstrained)
         .with_width_from_item(Some(job.widest()))
-        .track_scroll(job.scroll.clone())
+        .track_scroll(&job.scroll)
         .size_full();
 
         div()
@@ -3526,5 +3599,25 @@ mod tests {
         assert_eq!(segments, vec!["…", "cccccccccc", "dddd"]);
         let (_, segments) = breadcrumb(path, 40);
         assert_eq!(segments, vec!["…", "bbbbbbbbbb", "cccccccccc", "dddd"]);
+    }
+}
+
+/// Files dragged from the list. The preview under the pointer says how many.
+#[derive(Clone)]
+struct DraggedFiles(Vec<PathBuf>);
+
+impl Render for DraggedFiles {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let t = Theme::get(cx);
+        div()
+            .px(px(10.))
+            .py(px(6.))
+            .rounded(px(8.))
+            .bg(t.raised_bg)
+            .border_1()
+            .border_color(t.accent)
+            .text_color(t.text)
+            .text_size(px(12.))
+            .child(items(self.0.len()))
     }
 }
