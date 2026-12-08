@@ -1,5 +1,6 @@
-//! Image previews, with no dependency on the views: decoding a file into a small thumbnail ready
-//! for the GPU, and a small least-recently-used cache.
+//! Image and text previews, with no dependency on the views: decoding a file into a small
+//! thumbnail ready for the GPU, reading the start of a text file, and a small least-recently-used
+//! cache.
 //!
 //! gpui's own `img()` decodes at full resolution and keeps every image forever; a 24 MP photo
 //! would take about 96 MB. Thumbnails keep the preview cheap no matter how big the file is.
@@ -104,6 +105,60 @@ impl Loader {
         self.requests.send(Request { path, reply }).ok();
         receiver
     }
+}
+
+/// Bytes read from the start of a file for a text preview.
+pub const TEXT_BYTES: usize = 64 * 1024;
+/// Lines kept for a text preview, and characters kept of each line.
+pub const TEXT_LINES: usize = 300;
+pub const TEXT_COLUMNS: usize = 400;
+
+/// The start of a text file, ready to show: tabs expanded, long lines cut.
+pub struct TextPreview {
+    pub lines: Vec<String>,
+}
+
+/// Reads the start of `path` and returns it if it looks like text: UTF-8 (a character cut by
+/// the limit does not count against it) and no NUL bytes. `None` for anything else. Blocks.
+pub fn load_text(path: &Path) -> Option<TextPreview> {
+    use std::io::Read;
+    let mut file = fs::File::open(path).ok()?;
+    let mut bytes = Vec::with_capacity(TEXT_BYTES);
+    file.by_ref()
+        .take(TEXT_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    let cut = bytes.len() > TEXT_BYTES;
+    bytes.truncate(TEXT_BYTES);
+    text_preview(&bytes, cut).map(|lines| TextPreview { lines })
+}
+
+/// `cut`: the bytes stop before the end of the file, maybe in the middle of a character.
+fn text_preview(bytes: &[u8], cut: bool) -> Option<Vec<String>> {
+    if bytes.contains(&0) {
+        return None;
+    }
+    let text = match std::str::from_utf8(bytes) {
+        Ok(text) => text,
+        // Only a character cut at the end of what was read.
+        Err(error) if error.error_len().is_none() && cut => {
+            std::str::from_utf8(&bytes[..error.valid_up_to()]).ok()?
+        }
+        Err(_) => return None,
+    };
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+    let mut lines = Vec::new();
+    for line in text.lines() {
+        if lines.len() == TEXT_LINES {
+            break;
+        }
+        let (shown, _) = crate::buffer::expand_tabs(line);
+        lines.push(match shown.char_indices().nth(TEXT_COLUMNS) {
+            Some((cut, _)) => shown[..cut].to_owned(),
+            None => shown,
+        });
+    }
+    Some(lines)
 }
 
 /// Reads and decodes `path` into a thumbnail. Blocks: meant for a thread of its own.
@@ -412,5 +467,21 @@ mod tests {
         );
         assert_eq!(cache.peek(&"a"), Some(&10));
         assert!(!cache.touch(&"z"));
+    }
+
+    #[test]
+    fn text_previews() {
+        assert_eq!(
+            text_preview("a\tb\r\nc".as_bytes(), false),
+            Some(vec!["a   b".to_owned(), "c".to_owned()])
+        );
+        assert!(text_preview(&[b'a', 0, b'b'], false).is_none());
+        assert!(text_preview(&[b'a', 0xF1, b'b'], false).is_none());
+        // A character cut by the read limit still counts as text.
+        assert_eq!(text_preview(&[b'a', 0xC3], true), Some(vec!["a".to_owned()]));
+        assert!(text_preview(&[b'a', 0xC3], false).is_none());
+        let many = "x\n".repeat(TEXT_LINES + 5);
+        assert_eq!(text_preview(many.as_bytes(), false).unwrap().len(), TEXT_LINES);
+        assert_eq!(text_preview(b"", false), Some(Vec::new()));
     }
 }

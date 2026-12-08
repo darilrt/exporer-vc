@@ -53,8 +53,13 @@ Zed editor.
   they are copied). Drag a row out of the window to drop it into a browser, a file manager or any
   other application; dragging a marked row takes every mark. Dragging out works on Wayland, not
   yet on X11.
+- **Edit text files** with `o`: a small editor takes the whole window, with line numbers, find,
+  undo and the usual keys of a desktop editor. `Ctrl+S` saves and `Esc` goes back to the list,
+  asking first if there are unsaved changes. Files that are not text (images, PDFs, binaries)
+  open in the application the system associates with them.
 - **Quick look** with `Space`: a large preview of the entry under the cursor floats over the list,
-  whatever the window size, and follows the cursor as you move.
+  whatever the window size, and follows the cursor as you move. Text files show their first lines
+  there and in the preview panel; `o` opens them in the editor.
 
 ## Cheat sheet
 
@@ -108,6 +113,7 @@ Marks stay when you change folder. Without marks, operations act on the entry un
 | `dd`               | Move to the trash after confirmation                                       |
 | `D`               | Delete permanently; `y` / `Enter` confirms, `n` / `Esc` cancels            |
 | `Ctrl+C` / `×`    | Stop a paste or delete in progress                                         |
+| `o`               | Open a text file in the editor, any other file in its application          |
 
 `Ctrl+C` copies only when nothing is running in view; otherwise it interrupts. The register is
 shared between exporer windows, so you can copy in one and paste in another.
@@ -153,6 +159,27 @@ literal `%`. Some examples:
 | `& kitty`             | Open a terminal here                           |
 
 Clicking a command's row shows its output; its `×` stops it or discards a finished result.
+
+### Editor
+
+| Key                             | Action                                                        |
+| ------------------------------- | ------------------------------------------------------------- |
+| `Ctrl+S`                        | Save                                                          |
+| `Esc`                           | Back to the list; with unsaved changes, asks to save (`Enter`), discard (`d`) or cancel (`Esc`) |
+| `Ctrl+F`                        | Find; `Enter` / `Shift+Enter` next / previous, `Esc` closes   |
+| `F3` / `Shift+F3`               | Next / previous match                                         |
+| `Ctrl+Z` / `Ctrl+Shift+Z`, `Ctrl+Y` | Undo / redo                                               |
+| `Ctrl+C` / `Ctrl+X` / `Ctrl+V`  | Copy, cut, paste; without a selection, the whole line         |
+| `Tab` / `Shift+Tab`             | Indent; over several lines, indent or outdent them            |
+| `Ctrl+←` / `Ctrl+→`             | Move by words; with `Shift`, select                           |
+| `Home` / `End`                  | Start (first non-blank, then column 1) / end of the line      |
+| `Ctrl+Home` / `Ctrl+End`        | Start / end of the file                                       |
+| `Ctrl+Backspace` / `Ctrl+Delete` | Delete a word                                                |
+
+`Enter` keeps the indentation of the line. Line endings (`CRLF`) and a byte order mark are kept
+when saving, and files are written atomically with their permissions. If the file changed on disk
+since it was opened, the first save warns and the second one overwrites it. Text files up to
+16 MB in UTF-8 open in the editor.
 
 ### Text fields
 

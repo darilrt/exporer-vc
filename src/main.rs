@@ -1,5 +1,7 @@
 mod assets;
+mod buffer;
 mod complete;
+mod editor;
 mod explorer;
 mod fileops;
 mod listing;
@@ -53,6 +55,7 @@ fn main() {
             cx.set_global(Theme::dark());
             explorer::bind_keys(cx);
             text_input::bind_keys(cx);
+            editor::bind_keys(cx);
             cx.on_action(|_: &Quit, cx| cx.quit());
             cx.on_window_closed(|cx, _| {
                 if cx.windows().is_empty() {

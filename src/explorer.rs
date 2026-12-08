@@ -15,6 +15,7 @@ use std::collections::{HashSet, VecDeque};
 use std::ffi::{OsStr, OsString};
 use std::io;
 use std::ops::Range;
+use std::os::unix::ffi::OsStringExt;
 use std::path::{Path, PathBuf};
 use std::process::ExitStatus;
 use std::sync::Arc;
@@ -33,7 +34,9 @@ use gpui::{
 };
 
 use crate::assets::{MONO_FONT, UI_FONT, icon};
+use crate::buffer;
 use crate::complete;
+use crate::editor::{self, Editor};
 use crate::fileops::{self, Register, RegisterStore};
 use crate::listing::{self, Entry};
 use crate::preview;
@@ -75,6 +78,7 @@ actions!(
         Yank,
         Cut,
         Paste,
+        OpenFile,
         RunCommand,
         HistoryOlder,
         HistoryNewer,
@@ -190,6 +194,7 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("p p", Paste, list),
         KeyBinding::new("ctrl-x", Cut, list),
         KeyBinding::new("ctrl-v", Paste, list),
+        KeyBinding::new("o", OpenFile, list),
         KeyBinding::new("shift-down", ExtendDown, list),
         KeyBinding::new("shift-up", ExtendUp, list),
         KeyBinding::new("d d", TrashEntries, list),
@@ -432,6 +437,9 @@ pub struct Explorer {
     preview_pending: Option<(preview::Key, Task<()>)>,
     /// `None` if its thread could not start: then there are no image previews.
     preview_loader: Option<preview::Loader>,
+    /// The start of text files; `None` for files that are not text.
+    text_previews: preview::Cache<preview::Key, Option<Arc<preview::TextPreview>>>,
+    text_pending: Option<(preview::Key, Task<()>)>,
     /// The quick look floats over the list with a large preview of the entry under the cursor,
     /// whatever the window width.
     quick_look: bool,
@@ -468,6 +476,11 @@ pub struct Explorer {
     pending: Option<PathBuf>,
     /// Read in progress. Replacing it discards the previous one.
     _load: Option<Task<()>>,
+    /// The built-in editor (`o`), shown over the whole window while open.
+    editor: Option<Entity<Editor>>,
+    _editor_closed: Option<Subscription>,
+    /// File being read to open it in the editor.
+    _opening: Option<Task<()>>,
 }
 
 enum Row<'a> {
@@ -484,6 +497,21 @@ impl Explorer {
     ) -> Self {
         let focus = cx.focus_handle();
         window.focus(&focus, cx);
+        // Closing the window with unsaved changes in the editor asks first.
+        let this = cx.entity().downgrade();
+        window.on_window_should_close(cx, move |window, cx| {
+            this.update(cx, |this, cx| {
+                let Some(editor) = this.editor.clone() else {
+                    return true;
+                };
+                if !editor.read(cx).is_dirty() {
+                    return true;
+                }
+                editor.update(cx, |editor, cx| editor.request_quit(window, cx));
+                false
+            })
+            .unwrap_or(true)
+        });
         let path_input = cx.new(TextInput::new);
         let command_input = cx.new(TextInput::new);
         let path_focus = path_input.focus_handle(cx);
@@ -563,6 +591,8 @@ impl Explorer {
             previews: preview::Cache::new(PREVIEW_CACHE_SIZE),
             preview_pending: None,
             preview_loader: preview::Loader::new().ok(),
+            text_previews: preview::Cache::new(PREVIEW_CACHE_SIZE),
+            text_pending: None,
             quick_look: false,
             marks: Marks::default(),
             visual: None,
@@ -577,6 +607,9 @@ impl Explorer {
             notice: None,
             _notice_timer: None,
             _subscriptions: subscriptions,
+            editor: None,
+            _editor_closed: None,
+            _opening: None,
             scroll: UniformListScrollHandle::new(),
             home,
             cwd: start.clone(),
@@ -755,6 +788,80 @@ impl Explorer {
 
     fn open(&mut self, _: &Open, _: &mut Window, cx: &mut Context<Self>) {
         self.open_cursor(cx);
+    }
+
+    /// `o`: a folder opens as with `Enter`. A text file opens in the built-in editor; any other
+    /// file, in the application the system associates with it.
+    fn open_file(&mut self, _: &OpenFile, window: &mut Window, cx: &mut Context<Self>) {
+        let path = match self.row(self.cursor) {
+            Some(Row::Entry(entry)) if !entry.is_dir() => self.cwd.join(&entry.file_name),
+            _ => {
+                self.open_cursor(cx);
+                return;
+            }
+        };
+        let read = {
+            let path = path.clone();
+            blocking::unblock(move || buffer::load(&path))
+        };
+        self._opening = Some(cx.spawn_in(window, async move |this, cx| {
+            let loaded = read.await;
+            this.update_in(cx, |this, window, cx| {
+                this.file_read(path, loaded, window, cx);
+            })
+            .ok();
+        }));
+    }
+
+    fn file_read(
+        &mut self,
+        path: PathBuf,
+        loaded: Result<buffer::Loaded, buffer::NotText>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self._opening = None;
+        let name = path
+            .file_name()
+            .map_or_else(|| path.to_string_lossy(), |name| name.to_string_lossy())
+            .into_owned();
+        match loaded {
+            Ok(loaded) => {
+                let title = listing::display_path(&path, self.home.as_deref());
+                let editor = cx.new(|cx| Editor::new(path, title.into(), loaded, cx));
+                self._editor_closed = Some(cx.subscribe_in(
+                    &editor,
+                    window,
+                    |this, _, closed: &editor::Closed, window, cx| {
+                        this.editor_closed(closed.path.clone(), window, cx);
+                    },
+                ));
+                window.focus(&editor.focus_handle(cx), cx);
+                self.editor = Some(editor);
+                cx.notify();
+            }
+            Err(buffer::NotText::Io(error)) => {
+                let reason = fileops::describe(&error);
+                self.show_notice(format!("Could not open {name}: {reason}"), true, cx);
+            }
+            Err(buffer::NotText::Binary | buffer::NotText::TooLarge) => {
+                let mut command = b"xdg-open ".to_vec();
+                command.extend(shell::quote(path.as_os_str()));
+                self.launch_command(OsString::from_vec(command), cx);
+            }
+        }
+    }
+
+    /// Back to the list, read again, with the cursor on the edited file.
+    fn editor_closed(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        self.editor = None;
+        self._editor_closed = None;
+        window.focus(&self.focus, cx);
+        if path.parent() == Some(self.cwd.as_path()) {
+            let name = path.file_name().map(OsString::from);
+            self.load(self.cwd.clone(), name, true, cx);
+        }
+        cx.notify();
     }
 
     fn parent(&mut self, _: &Parent, _: &mut Window, cx: &mut Context<Self>) {
@@ -1743,6 +1850,56 @@ impl Explorer {
         self.preview_pending = Some((key, task));
     }
 
+    /// Key of the text preview for the entry under the cursor: any file that is not an image.
+    fn cursor_text_key(&self) -> Option<preview::Key> {
+        match self.row(self.cursor)? {
+            Row::Entry(entry) if !entry.is_dir() && !preview::can_preview(&entry.name) => {
+                Some(preview::Key {
+                    path: self.cwd.join(&entry.file_name),
+                    len: entry.len,
+                    modified: entry.modified,
+                })
+            }
+            _ => None,
+        }
+    }
+
+    /// The start of the file under the cursor if it is text, once read.
+    fn cursor_text(&self) -> Option<&Arc<preview::TextPreview>> {
+        self.cursor_text_key()
+            .and_then(|key| self.text_previews.peek(&key))
+            .and_then(Option::as_ref)
+    }
+
+    /// Like `request_preview`, for the start of a text file.
+    fn request_text_preview(&mut self, cx: &mut Context<Self>) {
+        let Some(key) = self.cursor_text_key() else {
+            self.text_pending = None;
+            return;
+        };
+        if self.text_previews.touch(&key)
+            || self
+                .text_pending
+                .as_ref()
+                .is_some_and(|(pending, _)| *pending == key)
+        {
+            return;
+        }
+        let path = key.path.clone();
+        let loaded_key = key.clone();
+        let task = cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(PREVIEW_DELAY).await;
+            let text = blocking::unblock(move || preview::load_text(&path)).await;
+            this.update(cx, |this, cx| {
+                this.text_pending = None;
+                this.text_previews.insert(loaded_key, text.map(Arc::new));
+                cx.notify();
+            })
+            .ok();
+        });
+        self.text_pending = Some((key, task));
+    }
+
     fn show_notice(&mut self, text: String, failed: bool, cx: &mut Context<Self>) {
         self.notice = Some(Notice {
             text: text.into(),
@@ -2455,7 +2612,14 @@ impl Explorer {
                         icon_frame(entry.kind.icon(), Some("No preview"))
                     }
                     // Not an image, or still loading.
-                    None => icon_frame(entry.kind.icon(), None),
+                    None => match self.cursor_text() {
+                        Some(text) => frame(PREVIEW_FRAME_MAX)
+                            .items_start()
+                            .justify_start()
+                            .bg(t.raised_bg)
+                            .child(text_lines(t, text, 11., 16.)),
+                        None => icon_frame(entry.kind.icon(), None),
+                    },
                 };
                 Some(
                     div()
@@ -2569,7 +2733,12 @@ impl Explorer {
                         Some(Err(preview::Failure::Unreadable)) => {
                             large_icon(entry.kind.icon(), Some("No preview"))
                         }
-                        None => large_icon(entry.kind.icon(), None),
+                        None => match self.cursor_text() {
+                            Some(text) => text_lines(t, text, 12.5, 19.)
+                                .size_full()
+                                .into_any_element(),
+                            None => large_icon(entry.kind.icon(), None),
+                        },
                     };
                     (entry.name.clone(), subtitle.into(), body)
                 }
@@ -2621,6 +2790,14 @@ impl Explorer {
                                     .child(subtitle),
                             ),
                     )
+                    .when(self.cursor_text().is_some(), |header| {
+                        header.child(
+                            hint(t, &["o"], "edit")
+                                .flex_none()
+                                .text_size(px(11.))
+                                .text_color(t.text_faint),
+                        )
+                    })
                     .child(
                         hint(t, &["Space"], "close")
                             .flex_none()
@@ -3259,9 +3436,13 @@ impl Render for Explorer {
         }
         self.register_view = register;
         let t = Theme::get(cx);
+        if let Some(editor) = &self.editor {
+            return div().size_full().child(editor.clone()).into_any_element();
+        }
         let show_preview = window.viewport_size().width >= px(PREVIEW_MIN_WINDOW_WIDTH);
         if show_preview || self.quick_look {
             self.request_preview(window, cx);
+            self.request_text_preview(cx);
         }
 
         div()
@@ -3300,6 +3481,7 @@ impl Render for Explorer {
                     .on_action(cx.listener(Self::yank))
                     .on_action(cx.listener(Self::cut))
                     .on_action(cx.listener(Self::paste))
+                    .on_action(cx.listener(Self::open_file))
                     .on_action(cx.listener(Self::trash))
                     .on_action(cx.listener(Self::ask_delete))
                     .on_action(cx.listener(Self::close_output))
@@ -3326,6 +3508,7 @@ impl Render for Explorer {
             .child(self.render_status(&t, cx))
             .children(self.render_completion(&t))
             .children(self.render_confirmation(&t, cx))
+            .into_any_element()
     }
 }
 
@@ -3364,6 +3547,31 @@ fn entry_subtitle(
         .into(),
         _ => format!("{} · {}", entry.type_text, entry.size_text).into(),
     }
+}
+
+/// The start of a text file, in monospace, cut at the bottom and right edges. An empty file says
+/// so.
+fn text_lines(t: &Theme, text: &preview::TextPreview, font_size: f32, line_height: f32) -> Div {
+    let lines = div()
+        .w_full()
+        .flex()
+        .flex_col()
+        .overflow_hidden()
+        .p(px(10.))
+        .font_family(MONO_FONT)
+        .text_size(px(font_size))
+        .line_height(px(line_height))
+        .text_color(t.text_muted)
+        .whitespace_nowrap();
+    if text.lines.is_empty() {
+        return lines.text_color(t.text_faint).child("Empty file");
+    }
+    lines.children(text.lines.iter().map(|line| {
+        div()
+            .flex_none()
+            .h(px(line_height))
+            .child(SharedString::from(line.clone()))
+    }))
 }
 
 /// An entry name with the matches of `pattern` highlighted.
